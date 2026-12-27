@@ -1,0 +1,106 @@
+name: Build unsigned iOS IPA
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "MaanWorld.zip"
+      - ".github/workflows/build-ios-ipa.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-ipa:
+    runs-on: macos-14
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Unzip project archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p extracted
+          unzip -q MaanWorld.zip -d extracted
+          echo "Archive contents:"
+          find extracted -maxdepth 5 -print | sort | head -500 | tee extracted-tree.txt
+          echo "Xcode projects:"
+          find extracted -name '*.xcodeproj' -o -name '*.xcworkspace' | sort | tee xcode-projects.txt
+
+      - name: Select Xcode project and scheme
+        id: select
+        shell: bash
+        run: |
+          set -euo pipefail
+          WORKSPACE="$(find extracted -name '*.xcworkspace' -print -quit)"
+          PROJECT="$(find extracted -name '*.xcodeproj' -print -quit)"
+          if [[ -n "$WORKSPACE" ]]; then
+            TARGET_FLAG=(-workspace "$WORKSPACE")
+          elif [[ -n "$PROJECT" ]]; then
+            TARGET_FLAG=(-project "$PROJECT")
+          else
+            echo "::error::The ZIP does not contain an .xcodeproj or .xcworkspace. It cannot produce an iOS IPA as supplied."
+            exit 1
+          fi
+          printf '%s\n' "${TARGET_FLAG[@]}" > target-flag.txt
+          xcodebuild "${TARGET_FLAG[@]}" -list -json > schemes.json
+          SCHEME="$(/usr/bin/python3 -c 'import json; d=json.load(open("schemes.json")); k="workspace" if "workspace" in d else "project"; print(d[k]["schemes"][0])')"
+          echo "scheme=$SCHEME" >> "$GITHUB_OUTPUT"
+          echo "target_path=${WORKSPACE:-$PROJECT}" >> "$GITHUB_OUTPUT"
+          echo "target_type=$([[ -n "$WORKSPACE" ]] && echo workspace || echo project)" >> "$GITHUB_OUTPUT"
+
+      - name: Archive unsigned iOS app
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ steps.select.outputs.target_type }}" == "workspace" ]]; then
+            TARGET=(-workspace "${{ steps.select.outputs.target_path }}")
+          else
+            TARGET=(-project "${{ steps.select.outputs.target_path }}")
+          fi
+          xcodebuild "${TARGET[@]}" \
+            -scheme "${{ steps.select.outputs.scheme }}" \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/MaanWorld.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            archive
+
+      - name: Package unsigned IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP="$(find "$RUNNER_TEMP/MaanWorld.xcarchive/Products/Applications" -maxdepth 1 -name '*.app' -print -quit)"
+          if [[ -z "$APP" ]]; then
+            echo "::error::Xcode archive completed but no .app was produced."
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/ipa/Payload"
+          ditto "$APP" "$RUNNER_TEMP/ipa/Payload/$(basename "$APP")"
+          cd "$RUNNER_TEMP/ipa"
+          /usr/bin/zip -qry "$GITHUB_WORKSPACE/MaanWorld-unsigned.ipa" Payload
+          file "$GITHUB_WORKSPACE/MaanWorld-unsigned.ipa"
+          ls -lh "$GITHUB_WORKSPACE/MaanWorld-unsigned.ipa"
+
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: MaanWorld-unsigned-IPA
+          path: MaanWorld-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload archive inspection report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: MaanWorld-build-inspection
+          path: |
+            extracted-tree.txt
+            xcode-projects.txt
+            schemes.json
+          if-no-files-found: ignore
+          retention-days: 7
